@@ -1,54 +1,108 @@
 services:
   roach1:
     image: cockroachdb/cockroach:v23.1.28
+    container_name: roach1
     hostname: roach1
-    command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach1
+    command: >-
+      start
+      --insecure
+      --advertise-addr=roach1
+      --join=roach1,roach2,roach3
+      --cache=256MiB
+      --max-sql-memory=256MiB
     ports:
-      - "26258:26257"   # direct SQL access to this node (debugging)
-      - "8080:8080"     # admin UI
+      - "26258:26257"   # direct SQL access to node 1 (debugging)
+      - "8080:8080"     # node 1 Admin UI
     volumes:
       - roach1-data:/cockroach/cockroach-data
+    networks:
+      - roachnet
+    restart: unless-stopped
 
   roach2:
     image: cockroachdb/cockroach:v23.1.28
+    container_name: roach2
     hostname: roach2
-    command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach2
+    command: >-
+      start
+      --insecure
+      --advertise-addr=roach2
+      --join=roach1,roach2,roach3
+      --cache=256MiB
+      --max-sql-memory=256MiB
     ports:
-      - "26259:26257"
-      - "8081:8080"
+      - "26259:26257"   # direct SQL access to node 2 (debugging)
+      - "8081:8080"     # node 2 Admin UI
     volumes:
       - roach2-data:/cockroach/cockroach-data
+    networks:
+      - roachnet
+    restart: unless-stopped
 
   roach3:
     image: cockroachdb/cockroach:v23.1.28
+    container_name: roach3
     hostname: roach3
-    command: start --insecure --join=roach1,roach2,roach3 --advertise-addr=roach3
+    command: >-
+      start
+      --insecure
+      --advertise-addr=roach3
+      --join=roach1,roach2,roach3
+      --cache=256MiB
+      --max-sql-memory=256MiB
     ports:
-      - "26260:26257"
-      - "8082:8080"
+      - "26260:26257"   # direct SQL access to node 3 (debugging)
+      - "8082:8080"     # node 3 Admin UI
     volumes:
       - roach3-data:/cockroach/cockroach-data
+    networks:
+      - roachnet
+    restart: unless-stopped
 
   init:
     image: cockroachdb/cockroach:v23.1.28
-    command: init --insecure --host=roach1
+    container_name: roach-init
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        echo "Waiting for CockroachDB cluster initialization..."
+        until /cockroach/cockroach init --insecure --host=roach1:26257 2>&1 | tee /tmp/init.out | grep -qiE "Cluster successfully initialized|cluster has already been initialized"; do
+          cat /tmp/init.out
+          sleep 2
+        done
+        cat /tmp/init.out
+        echo "Waiting for SQL readiness and ensuring bankdb exists..."
+        until /cockroach/cockroach sql --insecure --host=roach1:26257 -e "CREATE DATABASE IF NOT EXISTS bankdb;"; do
+          sleep 2
+        done
+        echo "CockroachDB cluster and bankdb are ready."
     depends_on:
       - roach1
       - roach2
       - roach3
+    networks:
+      - roachnet
     restart: "no"
 
   haproxy:
     image: haproxy:3.4
+    container_name: haproxy
     ports:
-      - "26257:26257"   # apps connect here
-      - "8404:8404"     # HAProxy stats page
+      - "26257:26257"   # load-balanced SQL endpoint (apps connect here)
+      - "8404:8404"     # HAProxy stats dashboard (/stats)
     volumes:
       - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     depends_on:
       - roach1
       - roach2
       - roach3
+    networks:
+      - roachnet
+    restart: unless-stopped
+
+networks:
+  roachnet:
+    driver: bridge
 
 volumes:
   roach1-data:
