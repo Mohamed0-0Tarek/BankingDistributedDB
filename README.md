@@ -12,7 +12,7 @@ A distributed banking transfer REST API built with **CockroachDB (v23.1)**, **HA
 | :--- | :--- | :---: | :--- |
 | **Task 1** | Infrastructure & Cluster Setup | ✅ Done | `docker-compose.yml`, `haproxy/haproxy.cfg` |
 | **Task 2** | Database Architect (Schema & ERD) | ⏳ In Progress | `db/schema.sql`, `db/seed.sql`, ERD |
-| **Task 3** | DB Layer & Reliability | ⏳ Pending | `app/db.py` |
+| **Task 3** | DB Layer & Reliability | ✅ Done | `app/db.py`, `app/test_failover.py`, `app/test_concurrency.py` |
 | **Task 4** | Core Banking API & Repo Lead | ⏳ Pending | `app/api.py`, `app/requirements.txt` |
 | **Task 5** | Load & Concurrency Testing | ⏳ Pending | `tests/` |
 | **Task 6** | Failover Testing & Final Report | ⏳ Pending | `tests/`, `README.md`, PDF Report |
@@ -139,20 +139,45 @@ docker exec roach1 cockroach sql --insecure --database=bankdb --execute="SELECT 
 - Verified that all three tables (`accounts`, `transfers`, and `idempotency_keys`) were created in `bankdb`.
 - Prepared and applied the seed data for testing the database structure and relationships.
 
-## Task 3: DB Layer & Reliability (Person 3 — Fill When Done)
+## Task 3: DB Layer & Reliability (Done)
 
 ### What Was Built
 
-- **Connection Pooling:** *(Describe `psycopg3` / `psycopg_pool` configuration and `DATABASE_URL` usage pointing to `bankdb`.)*
-- **Serialization Retry (`40001`):** *(Explain the retry wrapper, max attempts, and exponential backoff + jitter strategy.)*
-- **Idempotent Sends:** *(Explain how `Idempotency-Key` is checked and saved atomically inside the transaction.)*
-- **Connection Failover:** *(Explain how `OperationalError` / dropped connections are caught, discarded, and retried through HAProxy.)*
+- **Connection Pooling:** `psycopg_pool.ConnectionPool` connects through HAProxy on `localhost:26257` to the `bankdb` database. The pool uses `min_size=2`, `max_size=20`, `max_lifetime=60` and `check=ConnectionPool.check_connection`, so connections to a dead node are dropped instead of being handed to the code.
+
+- **Serialization Retry (`40001`):** `run_transaction(fn)` runs `fn(conn)` inside a transaction and retries on `SerializationFailure` (40001), `OperationalError` and `InterfaceError`, up to 8 attempts, with exponential backoff and full jitter (base 0.05s, capped at 2s). Every retry is logged with the attempt number, error kind and SQLSTATE.
+
+- **Idempotent Sends:** `transfer()` inserts the `Idempotency-Key` into `idempotency_keys` inside the same transaction using `ON CONFLICT (request_key) DO NOTHING RETURNING request_key`. If the key already exists it returns `{"status": "duplicate"}` and no money moves. The key insert, both balance updates and the `transfers` row commit together, so a failed attempt leaves no key behind and can be retried safely.
+
+- **Connection Failover:** Dead connections surface as `OperationalError` / `InterfaceError`, the pool discards them, and the retry is routed by HAProxy to a live node. Verified by stopping a node mid-run: 321 transfers completed with 0 errors and 0 duplicates after a single retry (`57P01 AdminShutdown`).
 
 ### Exposed Interface for `app/api.py`
 
-*(List the functions/wrappers and exceptions exported by `app/db.py`.)*
+`open_pool()`, `close_pool()`, `run_transaction(fn)`, `list_accounts()`, `get_account(account_number)`, and `transfer(sender, receiver, amount, idempotency_key)`, which returns `{"status": "ok"}` or `{"status": "duplicate"}` and raises `ValueError` for insufficient funds or a missing account.
 
----
+### How to Test
+
+```bash
+# Idempotency: transfer twice with the same key, the second must be blocked
+python app/db.py
+
+# Concurrency: 20 parallel transfers from the same account
+python app/test_concurrency.py
+
+# Failover: run for 60 seconds, then stop a node from another terminal
+python app/test_failover.py
+# during the run:
+docker stop roach3
+# afterwards:
+docker start roach3
+```
+
+### Verification Summary
+
+- **Idempotency:** sending the same `Idempotency-Key` twice returns `{"status": "ok"}` then `{"status": "duplicate"}`, and the balance changes only once.
+- **Invalid input:** negative amounts and transfers to the same account are rejected with `ValueError`.
+- **Serialization retry:** 20 parallel transfers from one account all succeeded (20 of 20), the final balance was exactly `before - 20 × amount`, and the contention produced `40001` serialization failures that were retried successfully, up to 7 attempts on the busiest thread.
+- **Failover:** with a node stopped mid-run, 321 transfers completed with 0 errors and 0 duplicates after a single retry (`57P01 AdminShutdown`); the node rejoined as Live afterwards.
 
 ## Task 4: Core Banking API (Person 4 — Fill When Done)
 
