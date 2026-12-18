@@ -11,9 +11,9 @@ A distributed banking transfer REST API built with **CockroachDB (v23.1)**, **HA
 | Task | Role | Status | Key Files |
 | :--- | :--- | :---: | :--- |
 | **Task 1** | Infrastructure & Cluster Setup | ✅ Done | `docker-compose.yml`, `haproxy/haproxy.cfg` |
-| **Task 2** | Database Architect (Schema & ERD) | ⏳ In Progress | `db/schema.sql`, `db/seed.sql`, ERD |
+| **Task 2** | Database Architect (Schema & ERD) | ✅ Done | `db/schema.sql`, `db/seed.sql`, `docs/ERD.png` |
 | **Task 3** | DB Layer & Reliability | ✅ Done | `app/db.py`, `app/test_failover.py`, `app/test_concurrency.py` |
-| **Task 4** | Core Banking API & Repo Lead | ⏳ Pending | `app/api.py`, `app/requirements.txt` |
+| **Task 4** | Core Banking API & Repo Lead | ✅ Done | `app/api.py`, `app/requirements.txt` |
 | **Task 5** | Load & Concurrency Testing | ⏳ Pending | `tests/` |
 | **Task 6** | Failover Testing & Final Report | ⏳ Pending | `tests/`, `README.md`, PDF Report |
 
@@ -23,15 +23,17 @@ A distributed banking transfer REST API built with **CockroachDB (v23.1)**, **HA
 
 ```text
 ├── app/
-│   ├── api.py              # Task 4: Banking REST API endpoints
+│   ├── api.py              # Task 4: Banking REST API endpoints (FastAPI)
 │   ├── db.py               # Task 3: psycopg3 pool, retry (40001), idempotency, failover
-│   └── requirements.txt    # Task 4: Python dependencies
+│   ├── requirements.txt    # Task 4: Python dependencies
+│   ├── test_concurrency.py # Task 3: Concurrent transfer stress check
+│   └── test_failover.py    # Task 3: Failover loop check
 ├── db/
 │   ├── schema.sql          # Task 2: Distributed database schema
 │   └── seed.sql            # Task 2: Initial seed data
 ├── docs/
 │   ├── schema_design.md    # Task 2: Schema design documentation
-│   └── erd.png             # Task 2: Entity Relationship Diagram
+│   └── ERD.png             # Task 2: Entity Relationship Diagram
 ├── haproxy/
 │   └── haproxy.cfg         # Task 1: HAProxy load balancer & health checks
 ├── tests/                  # Tasks 5 & 6: Load, concurrency, and failover stress tests
@@ -131,7 +133,7 @@ docker exec roach1 cockroach sql --insecure --database=bankdb --execute="SELECT 
 - `db/schema.sql` — Database schema and constraints.
 - `db/seed.sql` — Initial sample data.
 - `docs/schema_design.md` — Schema design explanation.
-- `docs/erd.png` — Entity Relationship Diagram.
+- `docs/ERD.png` — Entity Relationship Diagram.
 
 ### Verification Summary
 
@@ -179,27 +181,63 @@ docker start roach3
 - **Serialization retry:** 20 parallel transfers from one account all succeeded (20 of 20), the final balance was exactly `before - 20 × amount`, and the contention produced `40001` serialization failures that were retried successfully, up to 7 attempts on the busiest thread.
 - **Failover:** with a node stopped mid-run, 321 transfers completed with 0 errors and 0 duplicates after a single retry (`57P01 AdminShutdown`); the node rejoined as Live afterwards.
 
-## Task 4: Core Banking API (Person 4 — Fill When Done)
+## Task 4: Core Banking API (Done)
 
 ### What Was Built
 
-- **Framework & Architecture:** *(Brief note on API framework, validation, decimal handling, and status codes.)*
+- **Framework & Architecture:** Implemented the Banking REST API in `app/api.py` using **FastAPI**, **Pydantic v2**, and **Uvicorn**, with dependencies declared in `app/requirements.txt`.
+- **Pool Lifecycle & Concurrency:** Uses FastAPI's `lifespan` context manager to call `db.open_pool()` on startup and `db.close_pool()` on shutdown. Endpoints are synchronous (`def`) so FastAPI dispatches blocking `psycopg_pool` calls and retry backoffs across its worker threadpool without blocking the event loop.
+- **Exact Monetary Precision:** All monetary inputs and outputs (`initial_balance`, `balance`, `amount`) use Python `Decimal` (`max_digits=19`, `decimal_places=2`, quantized to `0.01`) instead of floats.
+- **Idempotency & Error Handling:**
+  - `POST /accounts` runs atomically inside `db.run_transaction()` using `idempotency_keys` (`operation = 'create_account'`) and returns `201 Created` on first creation, `200 OK` (`{"status": "duplicate"}`) on key replay, and `409 Conflict` on duplicate `account_number` with a new key (rolling back the unused key cleanly).
+  - `POST /transfers` delegates to `db.transfer()`, returning `201 Created` (`{"status": "ok"}`) or `200 OK` (`{"status": "duplicate"}`), and maps `ValueError` to `404 Not Found` (missing account) or `400 Bad Request` (insufficient funds).
+  - Unexpected `psycopg.Error` and `PoolTimeout` exceptions map cleanly to `503 Service Unavailable`.
 
 ### Endpoints
 
-| Method | Endpoint | Headers | Description |
-| :--- | :--- | :--- | :--- |
-| `POST` | `/accounts` | `Idempotency-Key` | Create a new bank account |
-| `GET` | `/accounts` | — | List accounts |
-| `GET` | `/accounts/{id}` | — | Get account details & balance |
-| `POST` | `/transfers` | `Idempotency-Key` | Transfer funds between two accounts |
-| `GET` | `/health` | — | Check API & cluster connectivity |
+| Method | Endpoint | Headers | Request / Notes | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/health` | — | Checks DB connectivity & returns `gateway_node` | `200`, `503` |
+| `GET` | `/accounts` | — | Lists all accounts (`account_number`, `holder_name`, `balance`) | `200`, `503` |
+| `GET` | `/accounts/{account_number}` | — | Returns single account details & balance | `200`, `404`, `503` |
+| `POST` | `/accounts` | `Idempotency-Key` (required) | JSON: `account_number`, `holder_name`, `initial_balance` | `201`, `200` (dup), `409`, `422`, `503` |
+| `POST` | `/transfers` | `Idempotency-Key` (required) | JSON: `sender_account_number`, `receiver_account_number`, `amount` | `201`, `200` (dup), `400`, `404`, `422`, `503` |
+| `GET` | `/accounts/{account_number}/transfers` | — | Lists account transfer history ordered `created_at DESC` | `200`, `404`, `503` |
 
 ### How to Run the API
 
 ```bash
-# Add virtual env setup, pip install -r app/requirements.txt, and run command
+# 1. Create and activate virtual environment (or use uv venv --python 3.12 --seed .venv)
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 2. Install dependencies
+pip install -r app/requirements.txt
+
+# 3. Start the API server (run from the repo root)
+uvicorn app.api:app --host 0.0.0.0 --port 8000
+
+# Interactive Swagger UI / OpenAPI docs:
+# http://localhost:8000/docs
 ```
+
+Quick smoke test with `curl`:
+
+```bash
+curl -s http://localhost:8000/health
+curl -s http://localhost:8000/accounts
+
+curl -s -X POST http://localhost:8000/transfers \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: demo-transfer-001" \
+  -d '{"sender_account_number":"1000000001","receiver_account_number":"1000000002","amount":"100.00"}'
+```
+
+### Verification Summary
+
+- **Cluster Routing (`GET /health`):** Verified `200 OK` across all 3 CockroachDB gateway nodes (`gateway_node`: `1`, `2`, `3`) routed by HAProxy.
+- **Idempotency & Conflict (`POST /accounts`):** Verified `201 Created` on initial creation, `200 duplicate` on key replay, and `409 Conflict` when reusing an existing `account_number` with a new key (confirming clean rollback of the rejected key in `idempotency_keys`).
+- **Transfers & Integrity (`POST /transfers` & `GET /accounts/{account_number}/transfers`):** Verified `201 Created` balance transfer, `200 duplicate` replay with no double deduction, `400` on insufficient funds, `404` on missing account, and ordered transfer history retrieval.
 
 ---
 
